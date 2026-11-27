@@ -7,19 +7,66 @@ use std::process::ExitCode;
 
 use cli::Command;
 
+// Ctrl-C asks running work to stop cleanly (the encoder is shut down properly and any
+// half-written file is removed) instead of killing it mid-encode.
+unsafe extern "C" {
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+}
+const SIGINT: i32 = 2;
+
+extern "C" fn on_interrupt(_: i32) {
+    aks_apple::cancel();
+}
+
+// Run politely: the teammate's own apps (editing, exporting) always get the machine first,
+// and aks takes what's spare. Lower CPU priority, plus macOS's "utility" quality of service.
+unsafe extern "C" {
+    fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+const PRIO_PROCESS: i32 = 0;
+const QOS_CLASS_UTILITY: u32 = 0x11;
+
 fn main() -> ExitCode {
+    unsafe {
+        signal(SIGINT, on_interrupt);
+        setpriority(PRIO_PROCESS, 0, 10);
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    }
+
     // Skip the first argument: it's the program's own path.
     let args: Vec<String> = env::args().skip(1).collect();
 
-    match cli::parse(&args) {
-        Ok(Command::Help) => commands::help(),
-        Ok(Command::Version) => commands::version(),
+    let command = match cli::parse(&args) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("error: {message}");
             eprintln!("Run '{} --help' for usage.", commands::NAME);
             return ExitCode::FAILURE;
         }
-    }
+    };
 
-    ExitCode::SUCCESS
+    let result = match command {
+        Command::Help => {
+            commands::help();
+            Ok(())
+        }
+        Command::Version => {
+            commands::version();
+            Ok(())
+        }
+        Command::Detect { video } => commands::detect(&video),
+        Command::Remove(args) => commands::remove(args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.to_string() == "cancelled" => {
+            eprintln!("\ncancelled: run the same command again to pick up where it stopped");
+            ExitCode::from(commands::CANCELLED_EXIT)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

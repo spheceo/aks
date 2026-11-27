@@ -1,0 +1,16 @@
+[package]
+name = "aks-apple"
+version.workspace = true
+edition.workspace = true
+description = "macOS backend for aks: AVFoundation decode/encode and Vision OCR"
+
+[dependencies]
+aks-core.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-av-foundation.workspace = true
+objc2-vision.workspace = true

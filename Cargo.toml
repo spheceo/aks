@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/cli", "crates/core", "crates/backends/apple"]
 
 # Shared settings that every crate can inherit with `<field>.workspace = true`.
 [workspace.package]
@@ -8,6 +8,17 @@ version = "0.0.1"
 edition = "2024"
 description = "object removal engine"
 
-# Our own crates, so members can depend on each other by name.
 [workspace.dependencies]
+# Our own crates.
 aks-core = { path = "crates/core" }
+aks-apple = { path = "crates/backends/apple" }
+
+# Bindings to Apple's frameworks (used by aks-apple only).
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-vision = { version = "0.3", features = ["objc2-core-graphics"] }
