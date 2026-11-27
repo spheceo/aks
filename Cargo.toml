@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# Shared settings that every crate can inherit with `<field>.workspace = true`.
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+description = "object removal engine"
+
+# Our own crates, so members can depend on each other by name.
+[workspace.dependencies]
+aks-core = { path = "crates/core" }

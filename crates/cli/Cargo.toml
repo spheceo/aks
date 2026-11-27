@@ -1,0 +1,13 @@
+[package]
+name = "aks-cli"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+# The installed command is `aks`, even though the crate is `aks-cli`.
+[[bin]]
+name = "aks"
+path = "src/main.rs"
+
+[dependencies]
+aks-core.workspace = true
