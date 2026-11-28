@@ -3,6 +3,9 @@ name = "aks-apple"
 version.workspace = true
 edition.workspace = true
 description = "macOS backend for aks: AVFoundation decode/encode and Vision OCR"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 aks-core.workspace = true

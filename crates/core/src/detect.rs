@@ -17,6 +17,7 @@
 
 use std::fmt;
 
+use crate::mask::{Rect, grow, overlaps, union};
 use crate::{Frame, Gray, Result};
 
 /// What kind of thing a detection is. Its name is used in IDs (`logo1`) and selectors.
@@ -141,9 +142,6 @@ pub fn detect(
     Ok(detections)
 }
 
-/// A box in frame pixels: (x0, y0, x1, y1), end exclusive.
-type Rect = (usize, usize, usize, usize);
-
 /// Text must be seen in at least this many scans in a row: shorter blips are usually
 /// text-like texture (labels, reflections), and real subtitles stay up for a second or more.
 const MIN_SCANS: usize = 3;
@@ -156,8 +154,6 @@ const TRANSIENT_SHARE: f64 = 0.5;
 /// (`scans`: time in seconds, boxes found then). `statics` are skipped. `step` is the time
 /// between scans; spans are widened by half of it each side, so nothing is cut short.
 pub fn detect_text(scans: &[(f64, Vec<TextBox>)], step: f64, frame: (usize, usize), statics: &[Detection]) -> Vec<Detection> {
-    let overlaps = |a: Rect, b: Rect| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
-    let union = |a: Rect, b: Rect| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
     // Same text when the boxes mostly coincide (overlap over union).
     let area = |r: Rect| ((r.2 - r.0) * (r.3 - r.1)) as f64;
     let same = |a: Rect, b: Rect| {
@@ -288,18 +284,6 @@ fn static_layers(frames: &[Frame]) -> (Vec<bool>, Gray) {
         })
         .collect();
     (persistent, Gray { w, h, px })
-}
-
-/// `mask` grown by `r` pixels in every direction.
-fn grow(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    let mut out = vec![false; w * h];
-    for (i, _) in mask.iter().enumerate().filter(|(_, m)| **m) {
-        let (x, y) = (i % w, i / w);
-        for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
-            out[yy * w + x.saturating_sub(r)..yy * w + (x + r + 1).min(w)].fill(true);
-        }
-    }
-    out
 }
 
 /// Within `area` (x0, y0, x1, y1), add every pixel the mask fully encloses, such as the

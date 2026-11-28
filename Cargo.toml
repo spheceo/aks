@@ -6,12 +6,15 @@ members = ["crates/cli", "crates/core", "crates/backends/apple"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-description = "object removal engine"
+description = "Fast pure-math logo, subtitle, and text removal engine for video"
+license = "MIT"
+repository = "https://github.com/spheceo/aks"
+readme = "README.md"
 
 [workspace.dependencies]
 # Our own crates.
-aks-core = { path = "crates/core" }
-aks-apple = { path = "crates/backends/apple" }
+aks-core = { version = "0.0.1", path = "crates/core" }
+aks-apple = { version = "0.0.1", path = "crates/backends/apple" }
 
 # Bindings to Apple's frameworks (used by aks-apple only).
 objc2 = { version = "0.6", features = ["exception"] }

@@ -1,15 +1,22 @@
 [package]
-name = "aks-cli"
+name = "aks"
 version.workspace = true
 edition.workspace = true
 description.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
-# The installed command is `aks`, even though the crate is `aks-cli`.
+[lib]
+name = "aks"
+path = "src/lib.rs"
+
 [[bin]]
 name = "aks"
 path = "src/main.rs"
 
 [dependencies]
 aks-core.workspace = true
-aks-apple.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+aks-apple.workspace = true

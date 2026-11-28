@@ -23,7 +23,7 @@ use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderTrackOutput, AVAssetWriter, AVAssetWriterInput,
     AVAssetWriterStatus,
-    AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4, AVMediaTypeVideo,
     AVURLAsset, AVVideoAllowFrameReorderingKey, AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeHEVC,
     AVVideoCompressionPropertiesKey, AVVideoEncoderSpecificationKey, AVVideoHeightKey, AVVideoWidthKey,
 };
@@ -31,14 +31,14 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeRange, kCMTimeZero};
 use aks_core::Time;
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
-use crate::read::{finished_ok, frame, open, track, video_reader};
+use crate::read::{audio_type, finished_ok, frame, open, track, video_reader, video_type};
 use crate::{CANCELLED, beat, ns, ns_error};
 
 /// H.265 bitrate, in bits per pixel per frame (≈3 Mbps at 1080p30, ≈350 kbps at 480p18).
@@ -129,6 +129,7 @@ fn run(
             // start to the start time, which would duplicate the previous chunk's last frame.
             // Starting early puts that trimmed copy before `start`, where it's skipped.
             let from = (start - warmup.max(LEAD_IN)).max(0.0);
+            // SAFETY: builds plain value structs.
             Some(unsafe { CMTimeRange { start: CMTime::with_seconds(from, 600), duration: CMTime::with_seconds(end - from, 600) } })
         }
     };
@@ -138,8 +139,10 @@ fn run(
             let asset = open(input)?;
             let (reader, out) = video_reader(&asset, range)?;
             let mut n = 0;
+            // SAFETY: reads from a reader that's started (by `video_reader`).
             while let Some(sample) = unsafe { out.copyNextSampleBuffer() } {
                 if CANCELLED.load(Ordering::Relaxed) {
+                    // SAFETY: stops that same reader.
                     unsafe { reader.cancelReading() };
                     return Ok(()); // the encoder sees the end, notices the cancel, and stops cleanly
                 }
@@ -159,6 +162,7 @@ fn run(
                     }
                     if decoded_tx.send((n, f)).is_err() {
                         // Encoder stopped early: its error is the one to report.
+                        // SAFETY: stops that same reader.
                         unsafe { reader.cancelReading() };
                         return Ok(());
                     }
@@ -214,9 +218,13 @@ fn encode(input: &Path, output: &Path, part: Part, hardware: bool, mut frames: i
         return if chunk { Ok(0) } else { Err("video has no frames".into()) };
     };
     let asset = open(input)?;
-    let fps = track(&asset, unsafe { AVMediaTypeVideo }).map_or(30.0, |t| unsafe { t.nominalFrameRate() } as f64);
+    // SAFETY: reads a property of a valid track.
+    let fps = track(&asset, video_type()).map_or(30.0, |t| unsafe { t.nominalFrameRate() } as f64);
     let (writer, video, adaptor) = video_writer(output, first.w, first.h, fps, hardware)?;
 
+    // SAFETY: AVFoundation calls on the writer, inputs and adaptor made above, in the order
+    // AVAssetWriter requires (inputs added, start, append while ready, finish). Raw memory is
+    // only touched in `copy_in`, which checks its own bounds.
     unsafe {
         // Audio: copied as-is, if there is any (chunks are video only: `join` adds it).
         let mut audio = if chunk { None } else { Audio::open(&asset)? };
@@ -250,7 +258,7 @@ fn encode(input: &Path, output: &Path, part: Part, hardware: bool, mut frames: i
             }
             autoreleasepool(|_| -> Result<()> {
                 let buf = pixel_buffer(&pool)?;
-                copy_in(&f, &buf);
+                copy_in(&f, &buf)?;
                 if !adaptor.appendPixelBuffer_withPresentationTime(&buf, cm(&f)) {
                     return Err(writer.error().map_or("writing a frame failed".into(), ns_error));
                 }
@@ -292,7 +300,8 @@ fn join_inner(chunks: &[PathBuf], audio_from: &Path, output: &Path) -> Result<()
         .iter()
         .map(|c| {
             let asset = open(c)?;
-            let track = track(&asset, unsafe { AVMediaTypeVideo }).ok_or("chunk has no video")?;
+            let track = track(&asset, video_type()).ok_or("chunk has no video")?;
+            // SAFETY: AVFoundation constructors with a valid asset and track.
             unsafe {
                 let out = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(&track, None);
                 let reader = AVAssetReader::assetReaderWithAsset_error(&asset).map_err(ns_error)?;
@@ -303,13 +312,20 @@ fn join_inner(chunks: &[PathBuf], audio_from: &Path, output: &Path) -> Result<()
         .collect::<Result<Vec<_>>>()?;
     // Compressed samples, skipping marker-only buffers (they carry no frames).
     let mut samples = readers.into_iter().flat_map(|(reader, out)| {
+        // SAFETY: starts a reader with its output added, then reads from it (only if it
+        // started) and counts samples in the buffers it returns.
         let started = unsafe { reader.startReading() };
+        // SAFETY: as above.
         std::iter::from_fn(move || unsafe { out.copyNextSampleBuffer() }.filter(|_| started).map(|s| (s, reader.clone())))
+            // SAFETY: as above.
             .filter(|(s, _)| unsafe { s.num_samples() } > 0)
     });
     let Some((first, _)) = samples.next() else { return Err("nothing to join".into()) };
 
     let path = output.to_str().ok_or("output path is not valid UTF-8")?;
+    // SAFETY: AVFoundation calls on the writer and inputs made here, in the order AVAssetWriter
+    // requires; compressed samples are passed through as-is. `addInput` can throw an
+    // Objective-C exception, which is caught rather than allowed to unwind into Rust.
     unsafe {
         let url = NSURL::fileURLWithPath(&NSString::from_str(path));
         let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, AVFileTypeMPEG4.unwrap()).map_err(ns_error)?;
@@ -372,6 +388,9 @@ fn video_writer(
     hardware: bool,
 ) -> Result<(Retained<AVAssetWriter>, Retained<AVAssetWriterInput>, Retained<AVAssetWriterInputPixelBufferAdaptor>)> {
     let path = output.to_str().ok_or("output path is not valid UTF-8")?;
+    // SAFETY: AVFoundation constructors with valid settings dictionaries (keys and value types
+    // as documented). Calls that can throw an Objective-C exception on settings the encoder
+    // rejects are wrapped in `exception::catch`, so nothing unwinds into Rust.
     unsafe {
         let url = NSURL::fileURLWithPath(&NSString::from_str(path));
         let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, AVFileTypeMPEG4.unwrap()).map_err(ns_error)?;
@@ -442,6 +461,7 @@ fn probe() -> Result<()> {
     let _ = std::fs::remove_file(&path);
     let (w, h) = (256, 144);
     let (writer, video, adaptor) = video_writer(&path, w, h, 30.0, true)?;
+    // SAFETY: as in `encode`: AVFoundation calls in the order AVAssetWriter requires.
     let result = unsafe {
         (|| -> Result<()> {
             if !writer.startWriting() {
@@ -455,7 +475,7 @@ fn probe() -> Result<()> {
                 }
                 let f = Frame { w, h, y: vec![128; w * h], uv: vec![128; w * h / 2], pts: Time { value: n, scale: 30 } };
                 let buf = pixel_buffer(&pool)?;
-                copy_in(&f, &buf);
+                copy_in(&f, &buf)?;
                 if !adaptor.appendPixelBuffer_withPresentationTime(&buf, cm(&f)) {
                     return Err("append failed".into());
                 }
@@ -475,28 +495,48 @@ fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, An
 }
 
 fn cm(f: &Frame) -> CMTime {
+    // SAFETY: builds a plain value struct.
     unsafe { CMTime::new(f.pts.value, f.pts.scale) }
 }
 
 fn pixel_buffer(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer>> {
     let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+    // SAFETY: the pool writes a new buffer, which we own (+1 retain, CoreFoundation's "Create"
+    // rule), into `raw`; it's checked for null before being wrapped, and released on drop.
     unsafe {
         CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut raw));
         Ok(CFRetained::from_raw(NonNull::new(raw).ok_or("out of pixel buffers")?))
     }
 }
 
-fn copy_in(f: &Frame, buf: &CVPixelBuffer) {
+/// Copy a frame into an NV12 pixel buffer of the same size.
+fn copy_in(f: &Frame, buf: &CVPixelBuffer) -> Result<()> {
+    // SAFETY: the buffer is NV12 (the pool was made for it) and checked to be the frame's
+    // size: a luma plane of `h` rows and a chroma plane of `h / 2`, rows `stride` bytes apart
+    // and at least `w` bytes long. Its memory is only written while locked, and only if the
+    // lock succeeded and the planes exist (non-null). The source rows are slices of the
+    // frame's own planes, bounds-checked by Rust, and can't overlap the buffer.
     unsafe {
-        CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::empty());
+        if CVPixelBufferGetWidth(buf) != f.w || CVPixelBufferGetHeight(buf) != f.h {
+            return Err("frame size changed mid-video".into());
+        }
+        if CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::empty()) != 0 {
+            return Err("can't write to the encoder's frame buffer".into());
+        }
+        let mut result = Ok(());
         for (plane, (src, rows)) in [(&f.y, f.h), (&f.uv, f.h / 2)].into_iter().enumerate() {
             let base = CVPixelBufferGetBaseAddressOfPlane(buf, plane) as *mut u8;
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, plane);
+            if base.is_null() || stride < f.w {
+                result = Err("the encoder's frame buffer isn't NV12".into());
+                break;
+            }
             for r in 0..rows {
-                std::ptr::copy_nonoverlapping(src[r * f.w..].as_ptr(), base.add(r * stride), f.w);
+                std::ptr::copy_nonoverlapping(src[r * f.w..(r + 1) * f.w].as_ptr(), base.add(r * stride), f.w);
             }
         }
         CVPixelBufferUnlockBaseAddress(buf, CVPixelBufferLockFlags::empty());
+        result
     }
 }
 
@@ -510,7 +550,9 @@ struct Audio {
 
 impl Audio {
     fn open(asset: &AVURLAsset) -> Result<Option<Audio>> {
-        let Some(track) = track(asset, unsafe { AVMediaTypeAudio }) else { return Ok(None) };
+        let Some(track) = track(asset, audio_type()) else { return Ok(None) };
+        // SAFETY: AVFoundation constructors with a valid asset and track; compressed samples
+        // are passed through as-is.
         unsafe {
             let output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(&track, None);
             let reader = AVAssetReader::assetReaderWithAsset_error(asset).map_err(ns_error)?;
@@ -524,7 +566,7 @@ impl Audio {
             }
             let hint = next.as_ref().and_then(|s| s.format_description());
             let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(
-                AVMediaTypeAudio.unwrap(),
+                audio_type().unwrap(),
                 None,
                 hint.as_deref(),
             );
@@ -538,6 +580,8 @@ impl Audio {
     /// finished when it runs out, otherwise the writer keeps waiting for more before
     /// accepting video.
     fn feed(&mut self, until: f64, wait: Option<&AVAssetWriter>) {
+        // SAFETY: AVFoundation calls on this struct's own reader output and writer input,
+        // appending only while the input says it's ready.
         unsafe {
             while let Some(sample) = &self.next {
                 let t = sample.presentation_time_stamp();

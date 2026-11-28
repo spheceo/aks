@@ -7,7 +7,8 @@ use crate::style;
 
 /// List everything in the video that can be removed.
 pub fn detect(video: &Path) -> Result<()> {
-    let (_, found) = analyse(video)?;
+    let input = video.canonicalize().map_err(|_| format!("no such file: {}", video.display()))?;
+    let (_, found) = analyse(&input)?;
     if found.is_empty() {
         println!("nothing found");
         return Ok(());

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "aks"
+version = "0.0.1"
+dependencies = [
+ "aks-apple",
+ "aks-core",
+]
+
+[[package]]
 name = "aks-apple"
 version = "0.0.1"
 dependencies = [
@@ -15,14 +23,6 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-vision",
-]
-
-[[package]]
-name = "aks-cli"
-version = "0.0.1"
-dependencies = [
- "aks-apple",
- "aks-core",
 ]
 
 [[package]]

@@ -71,3 +71,42 @@ fn video(arg: Option<&str>) -> Result<PathBuf, String> {
 fn list(value: &str) -> impl Iterator<Item = String> + '_ {
     value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|&v| v.into()).collect()
+    }
+
+    #[test]
+    fn parses_help_version_and_detect() {
+        assert!(matches!(parse(&[]), Ok(Command::Help)));
+        assert!(matches!(parse(&s(&["--help"])), Ok(Command::Help)));
+        assert!(matches!(parse(&s(&["-v"])), Ok(Command::Version)));
+        match parse(&s(&["detect", "clip.mp4"])).unwrap() {
+            Command::Detect { video } => assert_eq!(video, PathBuf::from("clip.mp4")),
+            _ => panic!("expected Detect"),
+        }
+        assert!(parse(&s(&["detect"])).is_err());
+        assert!(parse(&s(&["detect", "a.mp4", "b.mp4"])).is_err());
+    }
+
+    #[test]
+    fn parses_remove_flags_and_rejects_bad_args() {
+        match parse(&s(&["remove", "clip.mp4", "--only", "logo1, subs", "--keep", "a3f9", "-o", "out.mp4", "-y"])).unwrap() {
+            Command::Remove(r) => {
+                assert_eq!(r.video, PathBuf::from("clip.mp4"));
+                assert_eq!(r.only, vec!["logo1", "subs"]);
+                assert_eq!(r.keep, vec!["a3f9"]);
+                assert_eq!(r.output, Some(PathBuf::from("out.mp4")));
+                assert!(r.yes);
+                assert!(!r.worker);
+            }
+            _ => panic!("expected Remove"),
+        }
+        assert!(parse(&s(&["remove", "--only"])).is_err());
+        assert!(parse(&s(&["remove", "--bogus", "clip.mp4"])).is_err());
+    }
+}

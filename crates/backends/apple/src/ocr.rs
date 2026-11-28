@@ -87,6 +87,10 @@ fn guarded(img: &Gray, mode: Mode) -> Result<Vec<TextBox>> {
 }
 
 fn run(img: &Gray, mode: Mode, cpu: bool) -> Result<Vec<TextBox>> {
+    // SAFETY: the bitmap context draws on `px`: `w * h` bytes, one byte per pixel, rows `w`
+    // bytes apart, exactly as described to CoreGraphics. `px` is declared first, so it's
+    // dropped last, after the context and image that point into it. The rest are Vision calls
+    // with valid objects.
     unsafe {
         let mut px = img.px.clone();
         let space = CGColorSpace::new_device_gray();
