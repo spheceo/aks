@@ -31,7 +31,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from tqdm import tqdm
 
-from corrupt import synthesize_sample, yuv_to_rgb_bt601
+from corrupt import synthesize_pair, yuv_to_rgb_bt601
 from model import PRESETS, TemporalPatchUNet, build_model, count_params
 
 
@@ -40,7 +40,7 @@ CROP_SHAPES: list[tuple[int, int]] = [(128, 128), (64, 256), (96, 256)]
 
 
 class SnippetDataset(Dataset):
-    """Streams 7-frame SSD `.npy` snippets and applies live dual synthetic corruption."""
+    """Streams 7-frame SSD `.npy` snippets and yields consecutive (t, t+1) corrupted pairs."""
 
     def __init__(
         self,
@@ -100,22 +100,23 @@ class SnippetDataset(Dataset):
         t_req = self.temporal_frames
         t_saved = clip.shape[0]
         if t_saved >= t_req + 1:
-            # Slice 6 frames so we can optionally compute temporal consistency on (0..5) vs (1..6)
             start = rng.randint(0, t_saved - (t_req + 1)) if self.augment else 0
             window = clip[start : start + t_req + 1]
         else:
-            # Pad by repeating edge frames if snippet is shorter
             pad = t_req + 1 - t_saved
             window = np.concatenate([clip, np.repeat(clip[-1:], pad, axis=0)], axis=0)
 
         window = self._crop_and_augment(window, rng)
-
-        # Corrupt the 6-frame window with the same seed/overlay position for temporal pairs
-        inp0, tgt0, mask0 = synthesize_sample(window[:t_req], rng, real_h264=self.real_h264)
+        inp0, tgt0, mask0, inp1, tgt1, mask1 = synthesize_pair(
+            window, rng, temporal_frames=t_req, real_h264=self.real_h264
+        )
         return {
-            "input": torch.from_numpy(inp0),
-            "target": torch.from_numpy(tgt0),
-            "mask": torch.from_numpy(mask0),
+            "input0": torch.from_numpy(inp0),
+            "target0": torch.from_numpy(tgt0),
+            "mask0": torch.from_numpy(mask0),
+            "input1": torch.from_numpy(inp1),
+            "target1": torch.from_numpy(tgt1),
+            "mask1": torch.from_numpy(mask1),
         }
 
 
@@ -134,17 +135,22 @@ class SyntheticSmokeDataset(Dataset):
         rng = random.Random(1000 + idx)
         h, w = self.crop_hw
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        frames = np.empty((self.temporal_frames, h, w, 3), dtype=np.uint8)
-        for t in range(self.temporal_frames):
+        frames = np.empty((self.temporal_frames + 1, h, w, 3), dtype=np.uint8)
+        for t in range(self.temporal_frames + 1):
             r = ((xx + t * 3) / w * 220 + 20) % 255
             g = ((yy + t * 2) / h * 200 + 30) % 255
             b = (((xx + yy) * 0.5 + t * 4) / (w + h) * 240) % 255
             frames[t] = np.stack([r, g, b], axis=-1).astype(np.uint8)
-        inp, tgt, mask = synthesize_sample(frames, rng, real_h264=False)
+        inp0, tgt0, mask0, inp1, tgt1, mask1 = synthesize_pair(
+            frames, rng, temporal_frames=self.temporal_frames, real_h264=False
+        )
         return {
-            "input": torch.from_numpy(inp),
-            "target": torch.from_numpy(tgt),
-            "mask": torch.from_numpy(mask),
+            "input0": torch.from_numpy(inp0),
+            "target0": torch.from_numpy(tgt0),
+            "mask0": torch.from_numpy(mask0),
+            "input1": torch.from_numpy(inp1),
+            "target1": torch.from_numpy(tgt1),
+            "mask1": torch.from_numpy(mask1),
         }
 
 
@@ -158,7 +164,7 @@ def sobel_grad_l1(pred_y: torch.Tensor, target_y: torch.Tensor, mask: torch.Tens
     return ((px - tx).abs() * mask + (py - ty).abs() * mask).sum() / denom
 
 
-def compute_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+def compute_spatial_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """Masked L1 + dilated border-seam L1 + Sobel luminance edge sharpness."""
     diff = (pred - target).abs()
 
@@ -178,13 +184,33 @@ def compute_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -
     return 6.0 * l1_hole + 2.0 * l1_ring + 1.5 * l1_edge
 
 
+def compute_temporal_loss(
+    pred0: torch.Tensor,
+    pred1: torch.Tensor,
+    tgt0: torch.Tensor,
+    tgt1: torch.Tensor,
+    mask0: torch.Tensor,
+    mask1: torch.Tensor,
+) -> torch.Tensor:
+    """Match predicted frame-to-frame motion (pred1 - pred0) to true motion (tgt1 - tgt0).
+
+    Directly penalizes boiling/flicker on static regions (where tgt1 - tgt0 ≈ 0) while
+    preserving natural camera/hand motion when the scene moves behind the overlay.
+    """
+    union = torch.maximum(mask0, mask1)
+    dilated = F.max_pool2d(union, kernel_size=5, stride=1, padding=2)
+    motion_err = ((pred1 - pred0) - (tgt1 - tgt0)).abs()
+    denom = dilated.sum().clamp_min(1.0) * 3.0
+    return (motion_err * dilated).sum() / denom
+
+
 @torch.no_grad()
 def save_preview(model: nn.Module, batch: dict[str, torch.Tensor], out_path: Path, device: torch.device) -> None:
     """Save a visual strip: [corrupted center | mask | predicted clean | ground truth]."""
     model.eval()
-    inp = batch["input"][:4].to(device)
-    tgt = batch["target"][:4].to(device)
-    mask = batch["mask"][:4].to(device)
+    inp = batch["input0"][:4].to(device)
+    tgt = batch["target0"][:4].to(device)
+    mask = batch["mask0"][:4].to(device)
     pred = model(inp)
 
     center_off = (model.temporal_frames // 2) * 3
@@ -239,8 +265,9 @@ def main() -> None:
     ap.add_argument("--temporal-frames", type=int, default=5)
     ap.add_argument("--crop", choices=["128x128", "256x64", "256x96"], default="128x128")
     ap.add_argument("--epochs", type=int, default=80)
-    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--temporal-weight", type=float, default=3.0, help="Weight on consecutive-frame continuity loss")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--real-h264", action="store_true", help="Use real ffmpeg libx264 4:2:0 CRF 20-28 corruption")
     ap.add_argument("--compile", action="store_true", help="Enable torch.compile (best on Linux/WSL2 CUDA)")
@@ -253,7 +280,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    print(f"Device: {device} | bf16: {use_bf16} | preset: {args.preset}")
+    print(f"Device: {device} | bf16: {use_bf16} | preset: {args.preset} | temporal_weight: {args.temporal_weight}")
 
     base_model = build_model(args.preset, temporal_frames=args.temporal_frames).to(device)
     n_params = count_params(base_model)
@@ -286,45 +313,82 @@ def main() -> None:
 
     args.run.mkdir(parents=True, exist_ok=True)
     best_val = float("inf")
+    history: list[dict] = []
 
     for epoch in range(1, args.epochs + 1):
         train_model.train()
-        running = 0.0
+        running_loss = 0.0
+        running_temp = 0.0
         for batch in tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs}", leave=False):
-            inp = batch["input"].to(device, non_blocking=True)
-            tgt = batch["target"].to(device, non_blocking=True)
-            mask = batch["mask"].to(device, non_blocking=True)
+            inp0 = batch["input0"].to(device, non_blocking=True)
+            tgt0 = batch["target0"].to(device, non_blocking=True)
+            mask0 = batch["mask0"].to(device, non_blocking=True)
+            inp1 = batch["input1"].to(device, non_blocking=True)
+            tgt1 = batch["target1"].to(device, non_blocking=True)
+            mask1 = batch["mask1"].to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                pred = train_model(inp)
-                loss = compute_loss(pred, tgt, mask)
+                preds = train_model(torch.cat([inp0, inp1], dim=0))
+                pred0, pred1 = preds.chunk(2, dim=0)
+                spatial = 0.5 * (
+                    compute_spatial_loss(pred0, tgt0, mask0) + compute_spatial_loss(pred1, tgt1, mask1)
+                )
+                temporal = compute_temporal_loss(pred0, pred1, tgt0, tgt1, mask0, mask1)
+                loss = spatial + args.temporal_weight * temporal
             loss.backward()
             torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
             opt.step()
             update_ema(ema_model, base_model, decay=0.995)
-            running += float(loss.item())
+            running_loss += float(loss.item())
+            running_temp += float(temporal.item())
 
         sched.step()
-        train_loss = running / max(1, len(train_loader))
+        train_loss = running_loss / max(1, len(train_loader))
+        train_temp = running_temp / max(1, len(train_loader))
 
-        # Validation on EMA weights
+        # Validation on EMA weights (tracks both total loss and temporal flicker error)
         ema_model.eval()
         val_sum = 0.0
+        val_temp_sum = 0.0
         sample_batch = None
         with torch.no_grad():
             for batch in val_loader:
                 if sample_batch is None:
                     sample_batch = batch
-                inp = batch["input"].to(device, non_blocking=True)
-                tgt = batch["target"].to(device, non_blocking=True)
-                mask = batch["mask"].to(device, non_blocking=True)
+                inp0 = batch["input0"].to(device, non_blocking=True)
+                tgt0 = batch["target0"].to(device, non_blocking=True)
+                mask0 = batch["mask0"].to(device, non_blocking=True)
+                inp1 = batch["input1"].to(device, non_blocking=True)
+                tgt1 = batch["target1"].to(device, non_blocking=True)
+                mask1 = batch["mask1"].to(device, non_blocking=True)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    pred = ema_model(inp)
-                    val_sum += float(compute_loss(pred, tgt, mask).item())
+                    preds = ema_model(torch.cat([inp0, inp1], dim=0))
+                    pred0, pred1 = preds.chunk(2, dim=0)
+                    spatial = 0.5 * (
+                        compute_spatial_loss(pred0, tgt0, mask0) + compute_spatial_loss(pred1, tgt1, mask1)
+                    )
+                    temporal = compute_temporal_loss(pred0, pred1, tgt0, tgt1, mask0, mask1)
+                    val_sum += float((spatial + args.temporal_weight * temporal).item())
+                    val_temp_sum += float(temporal.item())
 
         val_loss = val_sum / max(1, len(val_loader))
-        print(f"epoch {epoch:03d} | train={train_loss:.4f} | val={val_loss:.4f} | lr={sched.get_last_lr()[0]:.2e}")
+        val_flicker = val_temp_sum / max(1, len(val_loader))
+        lr_now = sched.get_last_lr()[0]
+        print(
+            f"epoch {epoch:03d} | train={train_loss:.4f} (temp={train_temp:.4f}) "
+            f"| val={val_loss:.4f} (flicker={val_flicker:.4f}) | lr={lr_now:.2e}"
+        )
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "train_temp": train_temp,
+            "val_loss": val_loss,
+            "val_flicker": val_flicker,
+            "lr": lr_now,
+        })
+        (args.run / "metrics.json").write_text(json.dumps(history, indent=2))
 
         ckpt = {
             "preset": args.preset,
@@ -332,6 +396,7 @@ def main() -> None:
             "temporal_frames": args.temporal_frames,
             "epoch": epoch,
             "val_loss": val_loss,
+            "val_flicker": val_flicker,
             "model": base_model.state_dict(),
             "ema": ema_model.state_dict(),
         }

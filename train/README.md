@@ -41,27 +41,31 @@ Interrupted runs resume automatically at the last finished clip.
 
 ## 2. Train (~5 MB & ~10 MB FP16 Variants)
 
+Training supervises **consecutive frame pairs (`t` and `t+1`)** with masked L1 + 4 px seam-ring L1 + Sobel luminance edge loss + **temporal continuity loss** (`--temporal-weight`, matching `(pred1 - pred0)` to true motion `(tgt1 - tgt0)` so static regions don't boil and moving scenes track smoothly):
+
 ```bash
-# ~2.5M params (~5.0 MB FP16) — ~2–3h on RTX 4060
+# ~2.54M params (~5.08 MB FP16) — ~2–3h on RTX 4060
 python3 train/train.py \
   --snippets ~/datasets/aks_snippets \
   --preset small \
   --compile \
   --epochs 80 \
-  --batch-size 32 \
+  --batch-size 24 \
+  --temporal-weight 3.0 \
   --run runs/small_5mb
 
-# ~4.8M params (~9.6 MB FP16) — ~4–6h on RTX 4060
+# ~4.88M params (~9.76 MB FP16) — ~4–6h on RTX 4060
 python3 train/train.py \
   --snippets ~/datasets/aks_snippets \
   --preset medium \
   --compile \
   --epochs 80 \
-  --batch-size 24 \
+  --batch-size 16 \
+  --temporal-weight 3.0 \
   --run runs/medium_10mb
 ```
 
-Visual side-by-side strips (`corrupted | mask | pred | target`) are written every 5 epochs to `runs/<name>/samples/`.
+Epoch metrics (`train_loss`, `val_loss`, `val_flicker`) are logged to `runs/<name>/metrics.json` and side-by-side still previews (`corrupted | mask | pred | target`) are saved every 5 epochs to `runs/<name>/samples/`.
 
 ## 3. Export Raw `.aksin` FP16 Weights
 
@@ -73,3 +77,31 @@ python3 train/export_weights.py \
   --out runs/small_5mb/aks_inpainter_small.aksin \
   --verify
 ```
+
+## 4. Watch Real Video Results & Iterate on Continuity
+
+Never judge a video inpainter on still PNGs alone. After every run, run `train/infer_video.py` on blind holdout MP4s (works on both `.pt` checkpoints and exported `.aksin` FP16 weights):
+
+```bash
+python3 train/infer_video.py \
+  --ckpt runs/small_5mb/best.pt \
+  --video /path/to/holdout.mp4 --start 20 --duration 10 \
+  --box 0.02,0.02,0.22,0.12 --mode translucent \
+  --out runs/small_5mb/eval/clean.mp4 \
+  --side-by-side runs/small_5mb/eval/compare.mp4 \
+  --zoom-out runs/small_5mb/eval/zoom_compare.mp4 \
+  --contact-strip runs/small_5mb/eval/strip.png \
+  --metrics-json runs/small_5mb/eval/metrics.json
+```
+
+For temporary overlays like subtitles or **Like/Subscribe pop-ups**, add `--mode opaque --active-range 4.0-9.5`.
+
+### Agent Watch-and-Iterate Checklist
+
+Inspect `zoom_compare.mp4`, `compare.mp4`, `strip.png`, and `metrics.json` after each training run and iterate based on what the video actually shows:
+
+- **Boiling / shimmer in motion (`flicker_ratio > 1.4`):** Increase `--temporal-weight` (e.g. `3.0` → `5.0`) or widen temporal stack (`--temporal-frames 7`).
+- **Leftover translucent H.264 halos / chroma ghosts:** Fine-tune with `--real-h264` enabled so post-composite corruption uses real `libx264` 4:2:0 CRF 20–28 instead of fast JPEG approximation.
+- **Visible box seam (`seam_ratio > 1.3`):** Tune `--feather` or widen the border ring loss in `train/train.py`.
+- **Blurry/plastic texture inside large opaque boxes (subtitles, Like/Subscribe cards):** Compare `small` (~5 MB) vs. `medium` (~10 MB) on the same holdout clips and verify `train/corrupt.py` matches the real styles in `docs/inpainter_overlay_catalog.json`.
+

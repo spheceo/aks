@@ -303,20 +303,27 @@ def _simulate_420_compression(frames_u8: np.ndarray, rng: random.Random, real_h2
     return out
 
 
-def synthesize_sample(
+def synthesize_pair(
     clean_rgb_u8: np.ndarray,
     rng: random.Random,
+    temporal_frames: int = 5,
     real_h264: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Create a (model_input, target_yuv, mask) training triplet from a clean (T, H, W, 3) uint8 clip.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Create two consecutive training windows (t and t+1) from a clean (T+1, H, W, 3) uint8 clip.
+
+    Applies one consistent overlay + post-composite compression across all T+1 frames so the
+    training loop can directly supervise temporal stability `(pred1 - pred0)` vs `(tgt1 - tgt0)`.
 
     Returns:
-      - model_input: (T * 3 + 2, H, W) float32 in [0, 1]
-      - target_yuv:  (3, H, W) float32 in [0, 1] (center frame)
-      - mask:        (1, H, W) float32 in [0, 1]
+      - inp0, tgt0, mask0: window `0..T` (center = t)
+      - inp1, tgt1, mask1: window `1..T+1` (center = t+1)
     """
-    t, h, w, _ = clean_rgb_u8.shape
-    center = t // 2
+    n_total, h, w, _ = clean_rgb_u8.shape
+    if n_total < temporal_frames + 1:
+        raise ValueError(f"need at least {temporal_frames + 1} frames, got {n_total}")
+    clip = clean_rgb_u8[: temporal_frames + 1]
+    c0 = temporal_frames // 2
+    c1 = c0 + 1
 
     is_opaque = rng.random() < 0.55
     if is_opaque:
@@ -342,39 +349,58 @@ def synthesize_sample(
     drift_x = rng.choice([0, 0, 0, -1, 1]) if not is_opaque else rng.choice([0, 0, 0, 0, -2, 2])
     drift_y = rng.choice([0, 0, 0, -1, 1])
 
-    corrupted_u8 = np.empty_like(clean_rgb_u8)
-    center_mask = np.asarray(mask_img, dtype=np.float32) / 255.0
+    corrupted_u8 = np.empty_like(clip)
+    masks = np.empty((temporal_frames + 1, h, w), dtype=np.float32)
 
-    for i in range(t):
-        base = Image.fromarray(clean_rgb_u8[i], mode="RGB").convert("RGBA")
-        dx = drift_x * (i - center)
-        dy = drift_y * (i - center)
+    for i in range(temporal_frames + 1):
+        base = Image.fromarray(clip[i], mode="RGB").convert("RGBA")
+        dx = drift_x * (i - c0)
+        dy = drift_y * (i - c0)
         if dx != 0 or dy != 0:
             shifted = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             shifted.paste(ov, (dx, dy))
             comp = Image.alpha_composite(base, shifted)
+            shifted_m = Image.new("L", (w, h), 0)
+            shifted_m.paste(mask_img, (dx, dy))
+            masks[i] = np.asarray(shifted_m, dtype=np.float32) / 255.0
         else:
             comp = Image.alpha_composite(base, ov)
+            masks[i] = np.asarray(mask_img, dtype=np.float32) / 255.0
         corrupted_u8[i] = np.asarray(comp.convert("RGB"), dtype=np.uint8)
 
     # Post-composite compression so the model learns to erase real H.264 chroma halos & ringing
     if rng.random() < 0.85:
         corrupted_u8 = _simulate_420_compression(corrupted_u8, rng, real_h264=real_h264)
 
-    clean_yuv = rgb_to_yuv_bt601(clean_rgb_u8.astype(np.float32) / 255.0)
+    clean_yuv = rgb_to_yuv_bt601(clip.astype(np.float32) / 255.0)
     corrupted_yuv = rgb_to_yuv_bt601(corrupted_u8.astype(np.float32) / 255.0)
 
-    # For opaque hole-fill, zero out masked pixels on center frame (and keep neighbor frames raw
-    # so the network can still borrow revealed background from t-2..t+2 during camera motion).
-    if is_opaque:
-        m3 = center_mask[..., None]
-        corrupted_yuv[center] = corrupted_yuv[center] * (1.0 - m3)
+    def build_window(start: int, center: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        win = corrupted_yuv[start : start + temporal_frames].copy()
+        m = masks[center]
+        # For opaque hole-fill, zero out masked pixels on center frame while keeping neighbors
+        # intact so the network can borrow revealed background across camera motion.
+        if is_opaque:
+            win[temporal_frames // 2] = win[temporal_frames // 2] * (1.0 - m[..., None])
+        stack_chw = np.transpose(win, (0, 3, 1, 2)).reshape(temporal_frames * 3, h, w)
+        mask_chw = m[None, :, :]
+        task_chw = mask_chw if is_opaque else np.zeros_like(mask_chw)
+        inp = np.concatenate([stack_chw, mask_chw, task_chw], axis=0).astype(np.float32)
+        tgt = np.transpose(clean_yuv[center], (2, 0, 1)).astype(np.float32)
+        return inp, tgt, mask_chw.astype(np.float32)
 
-    # Build (T*3 + 2, H, W) CHW tensor
-    stack_chw = np.transpose(corrupted_yuv, (0, 3, 1, 2)).reshape(t * 3, h, w)
-    mask_chw = center_mask[None, :, :]
-    task_chw = mask_chw if is_opaque else np.zeros_like(mask_chw)
-    model_input = np.concatenate([stack_chw, mask_chw, task_chw], axis=0).astype(np.float32)
+    inp0, tgt0, mask0 = build_window(0, c0)
+    inp1, tgt1, mask1 = build_window(1, c1)
+    return inp0, tgt0, mask0, inp1, tgt1, mask1
 
-    target_yuv = np.transpose(clean_yuv[center], (2, 0, 1)).astype(np.float32)
-    return model_input, target_yuv, mask_chw.astype(np.float32)
+
+def synthesize_sample(
+    clean_rgb_u8: np.ndarray,
+    rng: random.Random,
+    real_h264: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Create a single (model_input, target_yuv, mask) triplet from a clean (T, H, W, 3) uint8 clip."""
+    t = clean_rgb_u8.shape[0]
+    padded = np.concatenate([clean_rgb_u8, clean_rgb_u8[-1:]], axis=0)
+    inp0, tgt0, mask0, _, _, _ = synthesize_pair(padded, rng, temporal_frames=t, real_h264=real_h264)
+    return inp0, tgt0, mask0
