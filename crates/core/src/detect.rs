@@ -147,6 +147,8 @@ type Rect = (usize, usize, usize, usize);
 /// Text must be seen in at least this many scans in a row: shorter blips are usually
 /// text-like texture (labels, reflections), and real subtitles stay up for a second or more.
 const MIN_SCANS: usize = 3;
+/// Boxes overlapping by at least this share of their union are the same text.
+const SAME_TEXT: f64 = 0.6;
 /// Text seen in less than this share of scans counts as coming and going.
 const TRANSIENT_SHARE: f64 = 0.5;
 
@@ -156,9 +158,17 @@ const TRANSIENT_SHARE: f64 = 0.5;
 pub fn detect_text(scans: &[(f64, Vec<TextBox>)], step: f64, frame: (usize, usize), statics: &[Detection]) -> Vec<Detection> {
     let overlaps = |a: Rect, b: Rect| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
     let union = |a: Rect, b: Rect| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+    // Same text when the boxes mostly coincide (overlap over union).
+    let area = |r: Rect| ((r.2 - r.0) * (r.3 - r.1)) as f64;
+    let same = |a: Rect, b: Rect| {
+        let i = (a.2.min(b.2).saturating_sub(a.0.max(b.0)) * a.3.min(b.3).saturating_sub(a.1.max(b.1))) as f64;
+        i >= SAME_TEXT * (area(a) + area(b) - i)
+    };
 
-    // 1. Spans: a box continues an open span if it overlaps that span's last box. A span
-    //    survives one scan where its box wasn't found, so a single miss doesn't split it.
+    // 1. Spans: one per piece of text on screen. A box continues an open span if it's the
+    //    same text as that span's last box; different text in the same place (the next
+    //    subtitle) starts a new one, so every span's box fits its own text. A span survives
+    //    one scan where its box wasn't found, so a single miss doesn't split it.
     struct Open {
         span: Span,
         last: Rect,
@@ -174,7 +184,7 @@ pub fn detect_text(scans: &[(f64, Vec<TextBox>)], step: f64, frame: (usize, usiz
             if statics.iter().any(|d| overlaps(d.bbox, bb)) {
                 continue;
             }
-            match open.iter().position(|o| overlaps(o.last, bb)) {
+            match open.iter().position(|o| same(o.last, bb)) {
                 Some(k) => {
                     let mut o = open.swap_remove(k);
                     (o.span.end, o.span.bbox, o.last, o.seen, o.missed) = (*t, union(o.span.bbox, bb), bb, o.seen + 1, 0);
@@ -195,20 +205,19 @@ pub fn detect_text(scans: &[(f64, Vec<TextBox>)], step: f64, frame: (usize, usiz
     }
     spans.extend(open.drain(..).map(|o| (o.span, o.seen)));
     let total = scans.len().max(1) as f64;
-    let mut spans: Vec<Span> = spans
-        .into_iter()
-        .filter(|(_, n)| *n >= MIN_SCANS && (*n as f64) < TRANSIENT_SHARE * total)
-        .map(|(mut s, _)| {
-            s.start = (s.start - step / 2.0).max(0.0);
-            s.end += step / 2.0;
-            s
-        })
-        .collect();
-    spans.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let widen = |mut s: Span| {
+        s.start = (s.start - step / 2.0).max(0.0);
+        s.end += step / 2.0;
+        s
+    };
+    spans.retain(|(_, n)| (*n as f64) < TRANSIENT_SHARE * total);
+    let (long, brief): (Vec<_>, Vec<_>) = spans.into_iter().partition(|(_, n)| *n >= MIN_SCANS);
 
-    // 2. Group spans whose boxes overlap into one detection each.
+    // 2. Group spans whose boxes overlap into one detection each, merging groups that grow
+    //    into each other.
     let mut groups: Vec<(Rect, Vec<Span>)> = vec![];
-    for s in spans {
+    for (s, _) in long {
+        let s = widen(s);
         match groups.iter().position(|(area, _)| overlaps(*area, s.bbox)) {
             Some(g) => {
                 groups[g].0 = union(groups[g].0, s.bbox);
@@ -217,6 +226,22 @@ pub fn detect_text(scans: &[(f64, Vec<TextBox>)], step: f64, frame: (usize, usiz
             None => groups.push((s.bbox, vec![s])),
         }
     }
+    while let Some((a, b)) = (0..groups.len()).flat_map(|a| (a + 1..groups.len()).map(move |b| (a, b))).find(|&(a, b)| overlaps(groups[a].0, groups[b].0)) {
+        let (area, spans) = groups.swap_remove(b);
+        groups[a].0 = union(groups[a].0, area);
+        groups[a].1.extend(spans);
+    }
+    // A brief blip inside an established group is that text too (a short subtitle like
+    // "no"), not texture: it's kept, so it's removed and never learned as background.
+    for (s, _) in brief {
+        if let Some(g) = groups.iter_mut().find(|(area, _)| overlaps(*area, s.bbox)) {
+            g.1.push(widen(s));
+        }
+    }
+    for (_, spans) in &mut groups {
+        spans.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+    groups.sort_by(|a, b| a.1[0].start.total_cmp(&b.1[0].start));
 
     let mut detections: Vec<Detection> = vec![];
     for (area, spans) in groups {
