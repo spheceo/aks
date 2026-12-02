@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 aks-core.workspace = true
+aks-inpaint.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 aks-apple.workspace = true

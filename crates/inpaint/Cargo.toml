@@ -1,0 +1,18 @@
+[package]
+name = "aks-inpaint"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust runner for aks's tiny temporal patch-inpainter (.aksin weights)"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+gemm = "0.18"
+serde_json = "1"
+
+
+[features]
+default = ["a1-lumen"]
+# Build the a1-lumen weights (2.8 MB) into the binary, so `Inpainter::builtin("a1-lumen")` needs no file.
+a1-lumen = []

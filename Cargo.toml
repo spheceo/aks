@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/core", "crates/backends/apple"]
+members = ["crates/cli", "crates/core", "crates/inpaint", "crates/backends/apple"]
 
 # Shared settings that every crate can inherit with `<field>.workspace = true`.
 [workspace.package]
@@ -14,6 +14,7 @@ readme = "README.md"
 [workspace.dependencies]
 # Our own crates.
 aks-core = { version = "0.0.1", path = "crates/core" }
+aks-inpaint = { version = "0.0.1", path = "crates/inpaint" }
 aks-apple = { version = "0.0.1", path = "crates/backends/apple" }
 
 # Bindings to Apple's frameworks (used by aks-apple only).

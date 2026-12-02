@@ -69,8 +69,8 @@ fn main() -> ExitCode {
             commands::version();
             Ok(())
         }
-        Command::Detect { video } => commands::detect(&video),
-        Command::Remove(args) => commands::remove(args),
+        Command::Detect { video, json } => commands::detect(&video, json),
+        Command::Remove(args) => commands::remove(*args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
